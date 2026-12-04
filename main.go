@@ -36,15 +36,19 @@ type project struct {
 	RolesApproved bool      `json:"rolesApproved"`
 }
 type segment struct {
-	Text     string `json:"text"`
-	Prompt   string `json:"prompt"`
-	Reviewed bool   `json:"reviewed"`
+	Text     string       `json:"text"`
+	Prompt   string       `json:"prompt"`
+	Reviewed bool         `json:"reviewed"`
+	Dialogue []speechLine `json:"dialogue,omitempty"`
 }
 type role struct {
-	Name      string `json:"name"`
-	Look      string `json:"look"`
-	Voice     string `json:"voice"`
-	Reference string `json:"reference"`
+	Name         string `json:"name"`
+	Look         string `json:"look"`
+	Voice        string `json:"voice"`
+	Reference    string `json:"reference"`
+	VoiceModel   string `json:"voiceModel,omitempty"`
+	VoiceSpeaker int    `json:"voiceSpeaker,omitempty"`
+	VoiceSeal    string `json:"voiceSeal,omitempty"`
 }
 
 func check(p project) error {
@@ -68,6 +72,7 @@ func check(p project) error {
 	if assembled.String() != p.Source {
 		return errors.New("原文覆盖校验失败：分段有遗漏或改动")
 	}
+	roleMap := map[string]role{}
 	for _, v := range p.Roles {
 		if len(v.Name) > 160 || len(v.Look) > 8192 || len(v.Voice) > 8192 || len(v.Reference) > 2<<20 {
 			return errors.New("角色信息或参考图过大")
@@ -75,8 +80,26 @@ func check(p project) error {
 		if p.RolesApproved && strings.TrimSpace(v.Name) == "" {
 			return errors.New("请填写全部角色名")
 		}
+		if v.Name != "" {
+			if _, found := roleMap[v.Name]; found {
+				return errors.New("角色姓名不能重复")
+			}
+			roleMap[v.Name] = v
+		}
+		if v.VoiceModel != "" {
+			if !voiceName.MatchString(v.VoiceModel) || v.VoiceSpeaker < 0 || v.VoiceSpeaker > 999 || (p.RolesApproved && !voiceSealRE.MatchString(v.VoiceSeal)) {
+				return errors.New("请锁定角色的本机声线文件")
+			}
+		} else if v.VoiceSeal != "" || v.VoiceSpeaker != 0 {
+			return errors.New("声线设定不完整")
+		}
 		if v.Reference != "" && !strings.HasPrefix(v.Reference, "data:image/png;base64,") && !strings.HasPrefix(v.Reference, "data:image/jpeg;base64,") && !strings.HasPrefix(v.Reference, "data:image/webp;base64,") {
 			return errors.New("不支持该参考图格式")
+		}
+	}
+	for _, s := range p.Segments {
+		if e := checkDialogue(s, roleMap, p.RolesApproved); e != nil {
+			return e
 		}
 	}
 	return nil
@@ -107,7 +130,7 @@ func handler(host, token, path string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; media-src 'self'; img-src data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		if r.Host != host {
 			http.Error(w, "Invalid host", 403)
@@ -125,7 +148,7 @@ func handler(host, token, path string) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		mediaGet := r.Method == http.MethodGet && production && (action == "preview" || action == "final")
+		mediaGet := r.Method == http.MethodGet && production && (action == "preview" || action == "final" || action == "dialogue-audio")
 		if !mediaGet && subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Studio-Key")), []byte(token)) != 1 {
 			http.Error(w, "Forbidden", 403)
 			return
@@ -191,7 +214,7 @@ func main() {
 		log.Fatal(e)
 	}
 	if len(os.Args) == 2 && os.Args[1] == "--version" {
-		fmt.Println("Novel Studio 0.2.0-dev")
+		fmt.Println("Novel Studio 0.3.0-dev")
 		return
 	}
 	ln, e := net.Listen("tcp4", "127.0.0.1:0")

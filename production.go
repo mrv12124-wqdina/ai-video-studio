@@ -30,10 +30,11 @@ type mediaInfo struct {
 	AudioDuration float64 `json:"audioSeconds"`
 }
 type receipt struct {
-	Digest   string    `json:"digest"`
-	Plan     string    `json:"plan"`
-	Media    mediaInfo `json:"media"`
-	Accepted bool      `json:"accepted"`
+	Digest      string    `json:"digest"`
+	Plan        string    `json:"plan"`
+	VoiceDigest string    `json:"voiceDigest,omitempty"`
+	Media       mediaInfo `json:"media"`
+	Accepted    bool      `json:"accepted"`
 }
 
 const shotCap = 250 << 20
@@ -177,9 +178,10 @@ func mediaKey(p project) string {
 }
 func planKey(p project, i int) string {
 	b, _ := json.Marshal(struct {
-		Prompt string
-		Text   string
-	}{p.Segments[i].Prompt, p.Segments[i].Text})
+		Prompt   string
+		Text     string
+		Dialogue []speechLine `json:",omitempty"`
+	}{p.Segments[i].Prompt, p.Segments[i].Text, p.Segments[i].Dialogue})
 	return fmt.Sprintf("%x", sha256.Sum256(b))
 }
 func currentReceipt(p project, i int, meta string) receipt {
@@ -232,6 +234,12 @@ func verified(p project, i int, path, meta string) (receipt, error) {
 	if v.Digest == "" {
 		return v, errors.New("这一镜尚未通过技术检测")
 	}
+	if len(p.Segments[i].Dialogue) > 0 {
+		_, speech, e := readSpeech(p, i, filepath.Dir(path))
+		if e != nil || !speech.Approved || speech.Digest != v.VoiceDigest {
+			return v, errors.New("画面与已批准的对白版本不匹配")
+		}
+	}
 	d, e := hashFile(path)
 	if e != nil || d != v.Digest {
 		return v, errors.New("镜头文件不存在或已改变，请重新检测")
@@ -266,11 +274,14 @@ func concatMovie(ctx context.Context, root string, project project, music string
 		if current == "portrait" {
 			width, height = height, width
 		}
-		norm := filepath.Join(root, fmt.Sprintf("normalized-%06d.mp4", i+1))
+		norm := filepath.Join(root, fmt.Sprintf("normalized-%06d.mov", i+1))
 		scale := "scale=" + width + ":" + height + ":force_original_aspect_ratio=decrease,pad=" + width + ":" + height + ":(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24"
-		_, e = runMedia(ctx, "ffmpeg", "-y", "-xerror", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file", "-f", "mov", "-i", path, "-map", "0:V:0", "-map", "0:a:0", "-vf", scale, "-af", "apad", "-shortest", "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", "48000", "-ac", "2", norm)
+		_, e = runMedia(ctx, "ffmpeg", "-y", "-xerror", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file", "-f", "mov", "-i", path, "-map", "0:V:0", "-map", "0:a:0", "-vf", scale, "-af", "asetpts=PTS-STARTPTS,apad", "-t", strconv.FormatFloat(rec.Media.VideoDuration, 'f', 6, 64), "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-bf", "0", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2", norm)
 		if e != nil {
 			return "", none, e
+		}
+		if _, e = probe(ctx, norm); e != nil {
+			return "", none, fmt.Errorf("第 %d 镜合成中间文件：%w", i+1, e)
 		}
 		list = append(list, "file "+filepath.Base(norm))
 	}
@@ -280,15 +291,19 @@ func concatMovie(ctx context.Context, root string, project project, music string
 	}
 	plain := filepath.Join(root, "assembled.mp4")
 	out := filepath.Join(root, "final.mp4")
-	_, e := runMedia(ctx, "ffmpeg", "-y", "-xerror", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file", "-f", "concat", "-safe", "1", "-i", listPath, "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-movflags", "+faststart", plain)
+	_, e := runMedia(ctx, "ffmpeg", "-y", "-xerror", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file", "-f", "concat", "-safe", "1", "-i", listPath, "-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", plain)
 	if e != nil {
 		return "", none, e
 	}
 	candidate := plain
 	if music != "" {
+		plainInfo, e := probe(ctx, plain)
+		if e != nil {
+			return "", none, e
+		}
 		candidate = filepath.Join(root, "mixed.mp4")
 		filters := "[0:a]aresample=48000,asplit=2[voice][key];[1:a]aresample=48000,volume=0.19[bed];[bed][key]sidechaincompress=threshold=0.025:ratio=6:attack=10:release=240[duck];[voice][duck]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]"
-		_, e = runMedia(ctx, "ffmpeg", "-y", "-xerror", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file", "-f", "mov", "-i", plain, "-stream_loop", "-1", "-protocol_whitelist", "file", "-i", music, "-filter_complex", filters, "-map", "0:v:0", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-shortest", "-movflags", "+faststart", candidate)
+		_, e = runMedia(ctx, "ffmpeg", "-y", "-xerror", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file", "-f", "mov", "-i", plain, "-stream_loop", "-1", "-protocol_whitelist", "file", "-i", music, "-filter_complex", filters, "-map", "0:v:0", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-ar", "48000", "-ac", "2", "-t", strconv.FormatFloat(plainInfo.Duration, 'f', 6, 64), "-movflags", "+faststart", candidate)
 		if e != nil {
 			return "", none, e
 		}
@@ -312,6 +327,10 @@ func concatMovie(ctx context.Context, root string, project project, music string
 func serveProduction(w http.ResponseWriter, r *http.Request, projectPath, action string) {
 	w.Header().Set("Cache-Control", "no-store")
 	fail := func(e error) { http.Error(w, e.Error(), 400) }
+	if action == "open-voices" {
+		openVoiceDirectory(w, r, projectPath)
+		return
+	}
 	p, e := readProject(projectPath)
 	if e != nil {
 		fail(e)
@@ -319,6 +338,10 @@ func serveProduction(w http.ResponseWriter, r *http.Request, projectPath, action
 	}
 	if action == "analyze" {
 		analyzeProduction(w, r, p)
+		return
+	}
+	if action == "seal-voices" {
+		sealVoices(w, r, p, projectPath)
 		return
 	}
 	if !p.RolesApproved || len(p.Segments) == 0 {
@@ -423,22 +446,43 @@ func serveProduction(w http.ResponseWriter, r *http.Request, projectPath, action
 			return
 		}
 	}
+	if strings.HasPrefix(action, "dialogue") {
+		speechCtx, stop := dialogueContext(ctx)
+		defer stop()
+		serveSpeech(speechCtx, w, r, p, i, projectPath, root, action)
+		return
+	}
 	switch {
 	case (action == "upload" || action == "render") && r.Method == "POST":
 		if currentReceipt(p, i, meta).Accepted {
 			fail(errors.New("此镜已通过；请先撤回验收，再替换"))
 			return
 		}
+		var dialogue string
+		var speech speechReceipt
+		if len(p.Segments[i].Dialogue) > 0 {
+			dialogue, speech, e = readSpeech(p, i, root)
+			if e != nil || !speech.Approved {
+				fail(errors.New("请先生成并试听批准对应角色的对白"))
+				return
+			}
+		}
 		temp := filepath.Join(root, fmt.Sprintf("incoming-%06d.mp4", i+1))
 		defer os.Remove(temp)
 		if action == "upload" {
 			e = stageVideo(w, r, temp, shotCap)
 		} else {
-			e = renderLocal(ctx, r, p, i, temp)
+			e = renderLocal(ctx, r, p, i, temp, dialogue)
 		}
 		if e != nil {
 			fail(e)
 			return
+		}
+		if dialogue != "" {
+			if e = muxApprovedSpeech(ctx, temp, dialogue, speech.Seconds); e != nil {
+				fail(e)
+				return
+			}
 		}
 		result, e := probe(ctx, temp)
 		if e == nil {
@@ -457,7 +501,7 @@ func serveProduction(w http.ResponseWriter, r *http.Request, projectPath, action
 			fail(e)
 			return
 		}
-		data, _ := json.Marshal(receipt{Digest: h, Media: result, Plan: planKey(p, i)})
+		data, _ := json.Marshal(receipt{Digest: h, Media: result, Plan: planKey(p, i), VoiceDigest: speech.Digest})
 		if e = save(meta, data); e != nil {
 			fail(e)
 			return
@@ -504,7 +548,7 @@ func serveProduction(w http.ResponseWriter, r *http.Request, projectPath, action
 	}
 }
 
-func renderLocal(ctx context.Context, r *http.Request, p project, i int, temp string) error {
+func renderLocal(ctx context.Context, r *http.Request, p project, i int, temp string, dialogue string) error {
 	b, e := io.ReadAll(io.LimitReader(r.Body, (2<<20)+1))
 	if e != nil || len(b) > 2<<20 {
 		return errors.New("ComfyUI 工作流最大 2 MiB")
@@ -512,5 +556,5 @@ func renderLocal(ctx context.Context, r *http.Request, p project, i int, temp st
 	if len(bytes.TrimSpace(b)) == 0 {
 		return errors.New("请导入已经在本机跑通的 ComfyUI API 工作流")
 	}
-	return executeComfy(ctx, b, p, i, temp)
+	return executeComfy(ctx, b, p, i, temp, dialogue)
 }

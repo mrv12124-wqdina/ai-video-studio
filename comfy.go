@@ -106,8 +106,11 @@ func postReference(ctx context.Context, data string) (string, error) {
 	if e != nil || len(raw) == 0 {
 		return "", errors.New("参考图数据无法解码")
 	}
+	return postLocalMedia(ctx, raw, ext)
+}
+func postLocalMedia(ctx context.Context, raw []byte, ext string) (string, error) {
 	id := make([]byte, 12)
-	if _, e = rand.Read(id); e != nil {
+	if _, e := rand.Read(id); e != nil {
 		return "", e
 	}
 	var body bytes.Buffer
@@ -135,7 +138,7 @@ func postReference(ctx context.Context, data string) (string, error) {
 		Subfolder string `json:"subfolder"`
 	}
 	if e = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); e != nil || result.Name == "" {
-		return "", errors.New("ComfyUI 没有返回可用的参考图文件名")
+		return "", errors.New("ComfyUI 没有返回可用的媒体文件名")
 	}
 	if result.Subfolder != "" {
 		return strings.TrimSuffix(result.Subfolder, "/") + "/" + result.Name, nil
@@ -205,6 +208,77 @@ func bindGraph(ctx context.Context, g map[string]comfyNode, p project, i int) er
 	if len(p.Roles) > 0 && len(refs) == 0 {
 		return errors.New("存在已确认角色，但工作流未绑定角色参考图；不能按文字重新捏脸")
 	}
+	for _, line := range shot.Dialogue {
+		for j, role := range p.Roles {
+			if role.Name == line.Role && refs[j+1] == "" {
+				return fmt.Errorf("说话角色 %s 未绑定对应参考图", role.Name)
+			}
+		}
+	}
+	return nil
+}
+func audioBinding(g map[string]comfyNode) (string, error) {
+	var id string
+	for k, node := range g {
+		for input, v := range node.Inputs {
+			if text, ok := v.(string); ok && text == "{{DIALOGUE_AUDIO}}" {
+				if id != "" || node.Class != "LoadAudio" || input != "audio" {
+					return "", errors.New("对白占位符只能出现在一个 LoadAudio 节点的 audio 输入")
+				}
+				id = k
+			}
+		}
+	}
+	if id == "" {
+		return "", errors.New("工作流没有绑定 {{DIALOGUE_AUDIO}}；不能用随机声线代替")
+	}
+	var depends func(string, map[string]bool) bool
+	depends = func(current string, seen map[string]bool) bool {
+		if current == id {
+			return true
+		}
+		if seen[current] {
+			return false
+		}
+		seen[current] = true
+		for _, raw := range g[current].Inputs {
+			ref, ok := raw.([]any)
+			if !ok || len(ref) != 2 {
+				continue
+			}
+			up, ok := ref[0].(string)
+			if ok && depends(up, seen) {
+				return true
+			}
+		}
+		return false
+	}
+	for k, node := range g {
+		class := strings.ToLower(node.Class)
+		if (strings.Contains(class, "savevideo") || strings.Contains(class, "videocombine")) && depends(k, map[string]bool{}) {
+			return id, nil
+		}
+	}
+	return "", errors.New("对白节点没有连到保存视频的链路")
+}
+func bindAudio(ctx context.Context, g map[string]comfyNode, path string) error {
+	id, e := audioBinding(g)
+	if e != nil {
+		return e
+	}
+	stat, e := os.Stat(path)
+	if e != nil || stat.Size() < 44 || stat.Size() > 30<<20 {
+		return errors.New("对白 WAV 文件无效或太大")
+	}
+	data, e := os.ReadFile(path)
+	if e != nil {
+		return e
+	}
+	name, e := postLocalMedia(ctx, data, ".wav")
+	if e != nil {
+		return e
+	}
+	g[id].Inputs["audio"] = name
 	return nil
 }
 
@@ -233,10 +307,15 @@ func returnedVideo(h comfyHistory) (comfyFile, error) {
 	return found[0], nil
 }
 
-func executeComfy(ctx context.Context, workflow []byte, p project, i int, temp string) error {
+func executeComfy(ctx context.Context, workflow []byte, p project, i int, temp string, dialogue string) error {
 	graph, e := readGraph(workflow)
 	if e != nil {
 		return e
+	}
+	if dialogue != "" {
+		if e = bindAudio(ctx, graph, dialogue); e != nil {
+			return e
+		}
 	}
 	if e = bindGraph(ctx, graph, p, i); e != nil {
 		return e

@@ -10,11 +10,11 @@ import (
 
 func TestModelDraftGuard(t *testing.T) {
 	p := project{Segments: []segment{{Text: "甲。"}, {Text: "乙。"}}}
-	valid := analysisDraft{Roles: []role{{Name: "甲", Reference: "do not trust model references"}}, Shots: []analysisShot{{2, "镜头乙"}, {1, "镜头甲"}}}
+	valid := analysisDraft{Roles: []role{{Name: "甲", Reference: "do not trust model references"}}, Shots: []analysisShot{{Index: 2, Prompt: "镜头乙"}, {Index: 1, Prompt: "镜头甲"}}}
 	if e := validateDraft(&valid, p); e != nil || valid.Roles[0].Reference != "" {
 		t.Fatal(e)
 	}
-	repeated := analysisDraft{Shots: []analysisShot{{1, "甲"}, {1, "甲"}}}
+	repeated := analysisDraft{Shots: []analysisShot{{Index: 1, Prompt: "甲"}, {Index: 1, Prompt: "甲"}}}
 	if validateDraft(&repeated, p) == nil {
 		t.Fatal("accepted missing index")
 	}
@@ -55,5 +55,24 @@ func TestReviewHTTP(t *testing.T) {
 	handler("127.0.0.1:9999", "abc", "ignored").ServeHTTP(w, req)
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("unexpected status %d", w.Code)
+	}
+}
+
+func TestDialogueMustReachVideo(t *testing.T) {
+	f := map[string]comfyNode{
+		"10": {Class: "LoadAudio", Inputs: map[string]any{"audio": "{{DIALOGUE_AUDIO}}"}},
+		"20": {Class: "LipSync", Inputs: map[string]any{"audio": []any{"10", 0}}},
+		"30": {Class: "SaveVideo", Inputs: map[string]any{"video": []any{"20", 0}}},
+	}
+	if id, e := audioBinding(f); e != nil || id != "10" {
+		t.Fatal(id, e)
+	}
+	f["30"].Inputs["video"] = []any{"50", 0}
+	if _, e := audioBinding(f); e == nil {
+		t.Fatal("accepted orphan audio")
+	}
+	f["10"].Inputs["other"] = "{{DIALOGUE_AUDIO}}"
+	if _, e := audioBinding(f); e == nil {
+		t.Fatal("accepted duplicate audio placeholder")
 	}
 }
