@@ -76,3 +76,15 @@ func TestDialogueMustReachVideo(t *testing.T) {
 		t.Fatal("accepted duplicate audio placeholder")
 	}
 }
+
+func TestObviousSpeechCoverageAndPronoun(t *testing.T) {
+	p := project{Segments: []segment{{Text: "梅兰说：“开灯。”"}}}
+	draft := analysisDraft{Roles: []role{{Name: "梅兰"}, {Name: "她"}}, Shots: []analysisShot{{Index: 1, Prompt: "保留原景"}}}
+	if validateDraft(&draft, p) == nil {
+		t.Fatal("accepted a missing explicitly quoted line")
+	}
+	draft.Shots[0].Dialogue = []speechLine{{Role: "梅兰", Text: "开灯。"}}
+	if e := validateDraft(&draft, p); e != nil || len(draft.Roles) != 1 {
+		t.Fatal(e, draft.Roles)
+	}
+}
