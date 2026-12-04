@@ -1,0 +1,296 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const comfyBase = "http://127.0.0.1:8188"
+
+var localModels = &http.Client{
+	Transport:     &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext, ResponseHeaderTimeout: 7 * time.Minute},
+	CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+type comfyNode struct {
+	Class  string         `json:"class_type"`
+	Inputs map[string]any `json:"inputs"`
+	Meta   map[string]any `json:"_meta,omitempty"`
+}
+type comfyFile struct {
+	Filename  string `json:"filename"`
+	Subfolder string `json:"subfolder"`
+	Type      string `json:"type"`
+}
+type comfyHistory struct {
+	Status struct {
+		State    string            `json:"status_str"`
+		Complete bool              `json:"completed"`
+		Messages []json.RawMessage `json:"messages"`
+	} `json:"status"`
+	Outputs map[string]map[string]json.RawMessage `json:"outputs"`
+}
+
+var tokenRole = regexp.MustCompile(`^\{\{ROLE_([1-9][0-9]*)_IMAGE\}\}$`)
+var comfyID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,80}$`)
+
+func localRequest(ctx context.Context, method, target, contentType string, body io.Reader) (*http.Response, error) {
+	req, e := http.NewRequestWithContext(ctx, method, target, body)
+	if e != nil {
+		return nil, e
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	resp, e := localModels.Do(req)
+	if e != nil {
+		return nil, fmt.Errorf("无法连接本机模型：%v", e)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		return nil, fmt.Errorf("本机模型拒绝请求（%d）：%s", resp.StatusCode, tail(string(b), 1000))
+	}
+	return resp, nil
+}
+func localJSON(ctx context.Context, method, target string, body any, dst any) error {
+	var data io.Reader
+	if body != nil {
+		b, e := json.Marshal(body)
+		if e != nil {
+			return e
+		}
+		data = bytes.NewReader(b)
+	}
+	resp, e := localRequest(ctx, method, target, "application/json", data)
+	if e != nil {
+		return e
+	}
+	defer resp.Body.Close()
+	return json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(dst)
+}
+
+func postReference(ctx context.Context, data string) (string, error) {
+	parts := strings.SplitN(data, ",", 2)
+	if len(parts) != 2 {
+		return "", errors.New("参考图无效")
+	}
+	ext := ".png"
+	switch parts[0] {
+	case "data:image/png;base64":
+	case "data:image/jpeg;base64":
+		ext = ".jpg"
+	case "data:image/webp;base64":
+		ext = ".webp"
+	default:
+		return "", errors.New("参考图不是 PNG、JPEG 或 WebP")
+	}
+	raw, e := base64.StdEncoding.DecodeString(parts[1])
+	if e != nil || len(raw) == 0 {
+		return "", errors.New("参考图数据无法解码")
+	}
+	id := make([]byte, 12)
+	if _, e = rand.Read(id); e != nil {
+		return "", e
+	}
+	var body bytes.Buffer
+	w := multipart.NewWriter(&body)
+	f, e := w.CreateFormFile("image", "novelstudio-"+hex.EncodeToString(id)+ext)
+	if e == nil {
+		_, e = f.Write(raw)
+	}
+	if e != nil {
+		return "", e
+	}
+	if e = w.WriteField("type", "input"); e != nil {
+		return "", e
+	}
+	if e = w.Close(); e != nil {
+		return "", e
+	}
+	resp, e := localRequest(ctx, "POST", comfyBase+"/upload/image", w.FormDataContentType(), &body)
+	if e != nil {
+		return "", e
+	}
+	defer resp.Body.Close()
+	var result struct {
+		Name      string `json:"name"`
+		Subfolder string `json:"subfolder"`
+	}
+	if e = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); e != nil || result.Name == "" {
+		return "", errors.New("ComfyUI 没有返回可用的参考图文件名")
+	}
+	if result.Subfolder != "" {
+		return strings.TrimSuffix(result.Subfolder, "/") + "/" + result.Name, nil
+	}
+	return result.Name, nil
+}
+
+func readGraph(b []byte) (map[string]comfyNode, error) {
+	var graph map[string]comfyNode
+	if json.Unmarshal(b, &graph) != nil || len(graph) == 0 || len(graph) > 1200 {
+		return nil, errors.New("请导入 ComfyUI API 格式 JSON，不是普通画布文件")
+	}
+	for _, n := range graph {
+		if n.Class == "" || n.Inputs == nil {
+			return nil, errors.New("工作流必须是 ComfyUI API 格式")
+		}
+		class := strings.ToLower(n.Class)
+		if strings.Contains(class, "api") || strings.Contains(class, "cloud") || strings.Contains(class, "openai") || strings.Contains(class, "kling") || strings.Contains(class, "veo") {
+			return nil, fmt.Errorf("拒绝可能调用外部服务的节点 %s；只支持本机模型工作流", n.Class)
+		}
+	}
+	return graph, nil
+}
+func bindGraph(ctx context.Context, g map[string]comfyNode, p project, i int) error {
+	shot := p.Segments[i]
+	var source strings.Builder
+	source.WriteString("写实真人电影，不要动画。按原文表现，不增删事件。保持角色外观、声音和场景延续。参考图片只定义对应角色的身份。\n原文：")
+	source.WriteString(shot.Text)
+	source.WriteString("\n镜头：")
+	source.WriteString(shot.Prompt)
+	for j, r := range p.Roles {
+		fmt.Fprintf(&source, "\n已确认角色 %d：%s；外观：%s；声线要求：%s。", j+1, r.Name, r.Look, r.Voice)
+	}
+	promptCount := 0
+	refs := make(map[int]string)
+	for _, n := range g {
+		for k, v := range n.Inputs {
+			s, is := v.(string)
+			if !is {
+				continue
+			}
+			if s == "{{SHOT_PROMPT}}" {
+				promptCount++
+				n.Inputs[k] = source.String()
+				continue
+			}
+			m := tokenRole.FindStringSubmatch(s)
+			if len(m) == 2 {
+				num, _ := strconv.Atoi(m[1])
+				if num <= 0 || num > len(p.Roles) || p.Roles[num-1].Reference == "" {
+					return fmt.Errorf("工作流需要第 %d 个角色的已确认参考图", num)
+				}
+				if refs[num] == "" {
+					name, e := postReference(ctx, p.Roles[num-1].Reference)
+					if e != nil {
+						return e
+					}
+					refs[num] = name
+				}
+				n.Inputs[k] = refs[num]
+			}
+		}
+	}
+	if promptCount != 1 {
+		return errors.New("工作流中需要且只允许一个 {{SHOT_PROMPT}} 输入")
+	}
+	if len(p.Roles) > 0 && len(refs) == 0 {
+		return errors.New("存在已确认角色，但工作流未绑定角色参考图；不能按文字重新捏脸")
+	}
+	return nil
+}
+
+func returnedVideo(h comfyHistory) (comfyFile, error) {
+	var found []comfyFile
+	unique := map[string]bool{}
+	for _, node := range h.Outputs {
+		for _, data := range node {
+			var outs []comfyFile
+			if json.Unmarshal(data, &outs) != nil {
+				continue
+			}
+			for _, v := range outs {
+				ext := strings.ToLower(filepath.Ext(v.Filename))
+				k := v.Type + ":" + v.Subfolder + "/" + v.Filename
+				if ext == ".mp4" && (v.Type == "output" || v.Type == "temp") && !unique[k] {
+					found = append(found, v)
+					unique[k] = true
+				}
+			}
+		}
+	}
+	if len(found) != 1 {
+		return comfyFile{}, fmt.Errorf("工作流必须返回且仅返回一个 MP4，实际返回 %d 个", len(found))
+	}
+	return found[0], nil
+}
+
+func executeComfy(ctx context.Context, workflow []byte, p project, i int, temp string) error {
+	graph, e := readGraph(workflow)
+	if e != nil {
+		return e
+	}
+	if e = bindGraph(ctx, graph, p, i); e != nil {
+		return e
+	}
+	var response struct {
+		ID string `json:"prompt_id"`
+	}
+	if e = localJSON(ctx, "POST", comfyBase+"/prompt", map[string]any{"prompt": graph}, &response); e != nil {
+		return e
+	}
+	if !comfyID.MatchString(response.ID) {
+		return errors.New("ComfyUI 没有返回有效的生成任务 ID")
+	}
+	timer := time.NewTicker(2 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return errors.New("等待本机 ComfyUI 超时，请先检查本机生成队列")
+		case <-timer.C:
+		}
+		var history map[string]comfyHistory
+		if e = localJSON(ctx, "GET", comfyBase+"/history/"+response.ID, nil, &history); e != nil {
+			return e
+		}
+		result, ok := history[response.ID]
+		if !ok {
+			continue
+		}
+		if result.Status.State == "error" {
+			return fmt.Errorf("ComfyUI 生成失败：%s", tail(fmt.Sprint(result.Status.Messages), 850))
+		}
+		if !result.Status.Complete {
+			continue
+		}
+		f, e := returnedVideo(result)
+		if e != nil {
+			return e
+		}
+		query := url.Values{"filename": {f.Filename}, "subfolder": {f.Subfolder}, "type": {f.Type}}
+		resp, e := localRequest(ctx, "GET", comfyBase+"/view?"+query.Encode(), "", nil)
+		if e != nil {
+			return e
+		}
+		defer resp.Body.Close()
+		dest, e := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if e != nil {
+			return e
+		}
+		n, e := io.Copy(dest, io.LimitReader(resp.Body, shotCap+1))
+		c := dest.Close()
+		if e != nil || c != nil || n == 0 || n > shotCap {
+			return errors.New("生成的视频为空、超过限制或下载失败")
+		}
+		return nil
+	}
+}

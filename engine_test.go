@@ -1,0 +1,59 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestModelDraftGuard(t *testing.T) {
+	p := project{Segments: []segment{{Text: "甲。"}, {Text: "乙。"}}}
+	valid := analysisDraft{Roles: []role{{Name: "甲", Reference: "do not trust model references"}}, Shots: []analysisShot{{2, "镜头乙"}, {1, "镜头甲"}}}
+	if e := validateDraft(&valid, p); e != nil || valid.Roles[0].Reference != "" {
+		t.Fatal(e)
+	}
+	repeated := analysisDraft{Shots: []analysisShot{{1, "甲"}, {1, "甲"}}}
+	if validateDraft(&repeated, p) == nil {
+		t.Fatal("accepted missing index")
+	}
+	tags := []listedModel{{Name: "abc:latest", Size: 100}, {Name: "abc:cloud", Size: 100}, {Name: "remote:latest", Size: 100, Remote: "remote"}}
+	if !isLocalModel("abc", tags) || isLocalModel("abc:cloud", tags) || isLocalModel("remote", tags) || isLocalModel("absent", tags) {
+		t.Fatal("incorrect local model validation")
+	}
+}
+func TestGraphInput(t *testing.T) {
+	a := []byte(`{"1":{"class_type":"CLIPTextEncode","inputs":{"text":"{{SHOT_PROMPT}}"}}}`)
+	g, e := readGraph(a)
+	if e != nil {
+		t.Fatal(e)
+	}
+	p := project{Segments: []segment{{Text: "原文", Prompt: "镜头指令"}}}
+	if e = bindGraph(t.Context(), g, p, 0); e != nil || !strings.Contains(g["1"].Inputs["text"].(string), "原文") {
+		t.Fatal("prompt not bound", e)
+	}
+	p.Roles = []role{{Name: "甲"}}
+	g, _ = readGraph(a)
+	if e = bindGraph(t.Context(), g, p, 0); e == nil {
+		t.Fatal("allowed unbound character")
+	}
+	if _, e = readGraph([]byte(`{"1":{"class_type":"OpenAIAPIVideo","inputs":{}}}`)); e == nil {
+		t.Fatal("allowed remote class")
+	}
+	var h comfyHistory
+	if e = json.Unmarshal([]byte(`{"outputs":{"3":{"gifs":[{"filename":"a.mp4","type":"output","subfolder":"frames"}]}}}`), &h); e != nil {
+		t.Fatal(e)
+	}
+	if file, e := returnedVideo(h); e != nil || file.Filename != "a.mp4" {
+		t.Fatal(file, e)
+	}
+}
+func TestReviewHTTP(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9999/abc/production/status", nil)
+	w := httptest.NewRecorder()
+	handler("127.0.0.1:9999", "abc", "ignored").ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("unexpected status %d", w.Code)
+	}
+}

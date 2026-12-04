@@ -1,0 +1,194 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>小说成片工作台</title>
+<style>
+:root{color-scheme:dark;--bg:#111820;--panel:#1b2630;--muted:#a8b9c7;--accent:#7ee2c6}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#f0f5f8;font:16px/1.6 system-ui,"Microsoft YaHei",sans-serif}header,main{max-width:1050px;margin:auto;padding:18px 22px}header{padding-top:32px}h1,h2,h3,p{margin:0 0 10px}h1{font-size:30px}h2{font-size:20px}h3{font-size:16px;color:var(--accent)}section{border:1px solid #354350;background:var(--panel);border-radius:12px;margin:0 0 15px;padding:15px}button,input,textarea{font:inherit}button{border:1px solid #557083;background:#253847;padding:7px 12px;border-radius:7px;color:#fff;cursor:pointer}button:disabled{opacity:.48;cursor:not-allowed}.primary{background:var(--accent);color:#0c2420;border-color:var(--accent);font-weight:650}input:not([type=file]),textarea{display:block;width:100%;color:#fff;background:#111c25;border:1px solid #455c6d;border-radius:6px;padding:7px;margin:3px 0 9px}textarea{resize:vertical}small,.muted{color:var(--muted)}.tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}article{border-top:1px solid #455c6d;margin-top:12px;padding-top:12px}#status[data-error="1"]{color:#ffb2a4}#status{margin-left:auto}pre{white-space:pre-wrap;max-height:200px;overflow:auto;background:#111c25;padding:8px;border-radius:6px}img{display:block;max-width:120px;max-height:130px;margin:8px 0}#choice{background:#111c25;color:white;padding:7px;max-width:100%}
+</style>
+<header><h1>小说成片工作台 <small>成片流程开发版</small></h1><p class="muted">全程本机 · 保留原文 · 角色确认 · 项目换机续做</p><p class="muted">先审批分镜再制作镜头；完成看片验收后，才能导出成片。仍需本机模型、参考图和 FFmpeg。</p></header>
+<main>
+<section><div class="tools"><button id="new">新建</button><button id="open">打开项目包</button><button id="export">导出项目包</button><button id="save" class="primary">保存</button><span id="status" role="status">正在读取本机项目…</span></div><input id="projectFile" type="file" accept=".novelstudio,.json" hidden></section>
+<section><h2>1. 导入原著</h2><label>项目名称<input id="title" maxlength="120"></label><div class="tools"><button id="loadSource">导入 TXT（UTF-8）</button><button id="split">保留原文并拆分</button></div><input id="sourceFile" type="file" accept=".txt,text/plain" hidden><label>原文<textarea id="source" rows="7" spellcheck="false"></textarea></label><small id="coverage"></small></section>
+<section><h2>2. 作者确认角色</h2><p class="muted">可整理角色名、外观、服装、声音设定和参考图。修改角色档案会取消此前的分镜通过状态。</p>
+<label>本机 Ollama 模型（可选，填已安装模型名）<input id="textModel" placeholder="例如 qwen2.5:3b"></label><button id="autoAnalyze">生成角色和分镜草案</button><p id="analysisStatus" class="muted"></p><div class="tools"><button id="addRole">添加角色</button><button id="approve" class="primary">确认角色档案</button><span id="roleState"></span></div><div id="roles"></div></section>
+<section><h2>3. 按原文顺序验收分镜</h2><p class="muted" id="progress"></p><div id="shot"></div></section>
+<section><h2>4. 镜头制作与成片验收</h2>
+<p class="muted">这里使用上方当前镜头。可从本机 ComfyUI 工作流生成，或导入已有的带声 MP4。制作必须按原著顺序。</p>
+<p id="productionShot"></p>
+<div class="tools"><button id="prodStatus">查看制作状态</button><button id="prodRender">本机生成此镜</button><button id="prodUpload">导入此镜 MP4</button><input id="renderWorkflow" type="file" accept=".json"><input id="prodFile" type="file" accept=".mp4,video/mp4" hidden></div>
+<p class="muted">使用本机已跑通的 API 格式工作流：提示词输入为 <code>{{SHOT_PROMPT}}</code>，角色图文件名可绑定为 <code>{{ROLE_1_IMAGE}}</code> 等；工作流需输出一个带声音的 MP4。</p>
+<p id="prodMessage" role="status"></p>
+<video id="prodPreview" controls preload="metadata" style="display:none;max-width:100%;max-height:380px"></video>
+<div id="manualChecks" style="display:none">
+<label><input type="checkbox" id="qcOriginal"> 原著情节和台词按此镜呈现</label><br>
+<label><input type="checkbox" id="qcIdentity"> 人物、服装和场景连续</label><br>
+<label><input type="checkbox" id="qcMotion"> 动作流畅，和上一镜接得上</label><br>
+<label><input type="checkbox" id="qcLips"> 有台词时口型同步；没有台词时确认为不适用</label><br>
+<label><input type="checkbox" id="qcSound"> 声音清楚、没有错配</label>
+</div>
+<div class="tools"><button id="prodAccept" class="primary">验收当前镜头</button><button id="prodUndo">撤回当前镜头及后续验收</button></div>
+</section>
+<section><h2>5. 合成与交付</h2>
+<label>背景音乐（可选，使用有权使用的 WAV、MP3 或 FLAC）<input id="music" type="file" accept=".wav,.mp3,.flac"></label>
+<p class="muted">保留原镜头音轨；选配乐后，台词或前景声较响时自动压低背景音乐。只有每个镜头通过验收后，才能导出 H.264 + AAC MP4。</p>
+<div class="tools"><button class="primary" id="finalExport">合成并检查成片</button><a id="finalDownload" hidden>下载 MP4</a></div>
+</section>
+</main>
+<script>
+"use strict";
+const el=id=>document.getElementById(id), empty=()=>({version:1,title:"",source:"",segments:[],roles:[],rolesApproved:false});
+let p=empty(), active=0, queue=Promise.resolve(), dirty=false, sourceDirty=false, pendingRaw=null;
+const key=location.pathname.split("/")[1];
+function status(m,error=false){const s=el("status");s.textContent=m;s.dataset.error=error?"1":"0"}
+function mk(tag,text){const x=document.createElement(tag);if(text!==undefined)x.textContent=text;return x}
+function change(){dirty=true;status("有未保存的修改")}
+function invalidate(){p.rolesApproved=false;for(const s of p.segments)s.reviewed=false;change()}
+function note(e){status(e.message||String(e),true)}
+function checkPending(){if(sourceDirty)throw Error("原文有编辑，请先点「保留原文并拆分」。")}
+function persist(data=p){
+ const body=JSON.stringify(data);
+ const job=queue.catch(()=>{}).then(async()=>{const r=await fetch("project",{method:"PUT",headers:{"Content-Type":"application/json","X-Studio-Key":key},body});if(!r.ok)throw Error((await r.text()).trim())});
+ queue=job;return job
+}
+async function save(){checkPending();const body=JSON.stringify(p);await persist();if(body===JSON.stringify(p)&&!sourceDirty){dirty=false;status("已保存到本机")}}
+function saveAction(fn){return async()=>{try{await fn()}catch(e){note(e)}}}
+function sync(scroll=false){el("title").value=p.title;el("source").value=p.source;sourceDirty=false;pendingRaw=null;renderRoles();renderShot();if(scroll)window.scrollTo(0,0)}
+function labelField(label,value,set,multiline=false){const l=mk("label",label), f=mk(multiline?"textarea":"input");if(multiline)f.rows=2;f.value=value;f.oninput=()=>set(f.value);l.append(f);return l}
+function refreshRoleState(){el("roleState").textContent=p.rolesApproved?"已确认":"待确认";el("approve").disabled=p.rolesApproved}
+function renderRoles(){
+ refreshRoleState();const root=el("roles");root.replaceChildren();
+ p.roles.forEach((r,i)=>{
+  const a=mk("article");a.append(mk("h3","角色 "+(i+1)));
+  const upd=(k,v)=>{r[k]=v;invalidate();refreshRoleState();renderShot()};
+  a.append(labelField("姓名",r.name,v=>upd("name",v)),labelField("外观及服装",r.look,v=>upd("look",v),true),labelField("声音设定",r.voice,v=>upd("voice",v)));
+  if(r.reference){const picture=mk("img");picture.alt="角色参考图";picture.src=r.reference;a.append(picture)}
+  const f=mk("input");f.type="file";f.accept="image/png,image/jpeg,image/webp";
+  f.onchange=saveAction(async()=>{const file=f.files[0];if(!file)return;if(!["image/png","image/jpeg","image/webp"].includes(file.type)||file.size>1400000)throw Error("请选择不大于 1.4 MB 的 PNG、JPEG 或 WebP。");const data=await new Promise((resolve,reject)=>{const rd=new FileReader();rd.onload=()=>resolve(rd.result);rd.onerror=reject;rd.readAsDataURL(file)});upd("reference",data);renderRoles()});
+  const remove=mk("button","删除此角色");remove.onclick=()=>{if(confirm("删除此角色档案？")){p.roles.splice(i,1);invalidate();renderRoles();renderShot()}};
+  a.append(mk("div","参考图"),f,remove);root.append(a)
+ })
+}
+function renderShot(){
+ const root=el("shot");root.replaceChildren();
+ updateProductionLabel();
+ const n=p.segments.length, done=p.segments.findIndex(s=>!s.reviewed), reviewed=done<0?n:done;
+ el("coverage").textContent=n?"已核对："+n+" 个原文分段，合并后与项目原文一致。":"尚未拆分";
+ el("progress").textContent=n?"已通过 "+reviewed+" / "+n+"。":"导入原文并拆分后会显示分镜初稿。";
+ if(!n)return;
+ active=Math.min(active,n-1);updateProductionLabel();const s=p.segments[active];
+ const nav=mk("div");nav.className="tools";
+ const prev=mk("button","上一镜"),next=mk("button","下一镜"), jump=mk("button","前往下一待审");
+ prev.disabled=!active;prev.onclick=()=>{active--;renderShot()};next.disabled=active>=n-1;next.onclick=()=>{active++;renderShot()};jump.disabled=reviewed===n;jump.onclick=()=>{active=reviewed;renderShot()};
+ nav.append(prev,mk("strong","镜头 "+(active+1)+" / "+n),next,jump);root.append(nav,mk("pre",s.text));
+ root.append(labelField("镜头提示词（草稿，可编辑）",s.prompt,v=>{s.prompt=v;for(let i=active;i<n;i++)p.segments[i].reviewed=false;change();el("progress").textContent="已修改提示词，请重新验收此镜及后续镜头。";ok.disabled=!p.rolesApproved||p.segments.findIndex(t=>!t.reviewed)!==active;ok.textContent="确认这一镜的分镜"},true));
+ const ok=mk("button",s.reviewed?"该镜已通过":"确认这一镜的分镜");
+ ok.className="primary";ok.disabled=!p.rolesApproved||active!==reviewed;ok.onclick=saveAction(async()=>{checkPending();s.reviewed=true;try{await save()}catch(e){s.reviewed=false;throw e}if(active+1<n)active++;renderShot()});
+ root.append(ok);
+}
+function segments(text){return(text.match(/[^\r\n]+(?:\r\n|\r|\n)*|(?:\r\n|\r|\n)+/g)||[]).map(t=>({text:t,prompt:t.trim()?"画面依据原文，不新增情节。保持已确认的角色外观与服装、场景布局和前后动作。\n原文："+t.trim():"",reviewed:false}));}
+el("title").oninput=()=>{p.title=el("title").value;change()};
+el("source").oninput=()=>{pendingRaw=null;sourceDirty=el("source").value!==p.source;change()};
+el("save").onclick=saveAction(save);
+el("loadSource").onclick=()=>el("sourceFile").click();
+el("sourceFile").onchange=saveAction(async()=>{const f=el("sourceFile").files[0];el("sourceFile").value="";if(!f)return;if(f.size>4*1024*1024)throw Error("TXT 大于 4 MiB，请按章节导入。");const content=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(await f.arrayBuffer());if(p.segments.length&&!confirm("载入新原文会重做现有分镜。继续？"))return;el("source").value=content;pendingRaw=content;sourceDirty=true;if(!p.title){p.title=f.name.replace(/\.txt$/i,"");el("title").value=p.title}change();status("TXT 已读取。请点「保留原文并拆分」。")});
+el("split").onclick=saveAction(async()=>{const t=pendingRaw??(sourceDirty?el("source").value:p.source);if(!t.trim())throw Error("请先导入或粘贴原文");if(p.segments.length&&!confirm("重新拆分会清除已经编辑的提示词和验收结果，继续？"))return;
+const next=segments(t);if(next.map(s=>s.text).join("")!==t)throw Error("原文校验失败。");const candidate={...p,source:t,segments:next};await persist(candidate);p=candidate;active=0;dirty=false;sync();status("原文与分镜初稿已保存")});
+el("addRole").onclick=()=>{p.roles.push({name:"",look:"",voice:"",reference:""});invalidate();renderRoles();renderShot()};
+el("approve").onclick=saveAction(async()=>{checkPending();if(!p.segments.length)throw Error("请先拆分原文。");if(p.roles.some(r=>!r.name.trim()))throw Error("请填写全部角色名。");if(!p.roles.length&&!confirm("这段没有角色，需要按无角色镜头确认吗？"))return;p.rolesApproved=true;try{await save()}catch(e){p.rolesApproved=false;throw e}renderRoles();renderShot()});
+el("new").onclick=saveAction(async()=>{if(!confirm("新建会替换本机当前项目。请先导出想保留的项目。继续？"))return;const q=empty();await persist(q);p=q;active=0;dirty=false;sync(true);status("已新建项目")});
+el("open").onclick=()=>el("projectFile").click();
+el("projectFile").onchange=saveAction(async()=>{const f=el("projectFile").files[0];el("projectFile").value="";if(!f)return;if(f.size>16*1024*1024)throw Error("项目包超过 16 MiB。");const q=JSON.parse(await f.text());if(!confirm("打开项目包会替换本机当前项目。继续？"))return;await persist(q);p=q;p.roles=p.roles||[];p.segments=p.segments||[];active=Math.max(0,p.segments.findIndex(s=>!s.reviewed));dirty=false;sync(true);status("项目已恢复，可继续制作")});
+el("export").onclick=saveAction(async()=>{await save();const u=URL.createObjectURL(new Blob([JSON.stringify(p)],{type:"application/json"}));const a=mk("a");a.href=u;a.download=(p.title||"小说项目").replace(/[<>:"/\\|?*]/g,"_")+".novelstudio";a.click();setTimeout(()=>URL.revokeObjectURL(u),2000);status("项目包已导出")});
+el("autoAnalyze").onclick=async()=>{
+ const button=el("autoAnalyze"), status=el("analysisStatus");
+ if(p.rolesApproved){status.textContent="这份项目的角色已确认，不能覆盖。";return}
+ if(p.roles.length&&!confirm("采用模型草案会替换未确认角色档案和提示词，是否继续？"))return;
+ const model=el("textModel").value.trim();if(!model){status.textContent="请填写本机已经安装的模型名。";return}
+ button.disabled=true;status.textContent="正在使用本机 Ollama 分析…";
+ try{
+  await save();const original=JSON.stringify(p);
+  const response=await prodRequest("analyze","POST",JSON.stringify({model}),null,{"Content-Type":"application/json"});
+  const draft=await response.json();
+  if(original!==JSON.stringify(p)||sourceDirty)throw Error("分析期间项目已经变化，未覆盖。");
+  const map=new Map(draft.shots.map(s=>[s.index,s.prompt]));
+  const q={...p,roles:draft.roles||[],rolesApproved:false,segments:p.segments.map((s,i)=>({...s,prompt:map.get(i+1),reviewed:false}))};
+  await persist(q);p=q;dirty=false;renderRoles();renderShot();status.textContent="草案已保存。原文未改动，请检查角色与镜头后确认。";
+ }catch(e){status.textContent=e.message||String(e)}finally{button.disabled=false}
+};
+const qcNames=["Original","Identity","Motion","Lips","Sound"];
+let reviewFor=-1, prodBusy=false;
+function updateProductionLabel(){
+ if(!el("productionShot"))return;
+ el("productionShot").textContent=p.segments.length?"当前是第 "+(active+1)+" 镜":"尚无镜头";
+ if(reviewFor!==active || !p.segments.length) clearProductionPreview();
+}
+function clearProductionPreview(){
+ reviewFor=-1;
+ const video=el("prodPreview");if(video.hasAttribute("src")){video.removeAttribute("src");video.load()}video.style.display="none";
+ el("manualChecks").style.display="none";
+ for(const k of qcNames)el("qc"+k).checked=false;
+}
+function prodURL(action,i){return "production/"+action+(i==null?"":"?shot="+i)}
+async function prodRequest(action,method="GET",body=null,i=null,headers={}){
+ const res=await fetch(prodURL(action,i),{method,body,headers:{"X-Studio-Key":key,...headers}});
+ if(!res.ok)throw Error((await res.text()).trim());return res;
+}
+function prodWrap(fn){return async()=>{if(prodBusy)return;prodBusy=true;
+ for(const id of ["prodStatus","prodRender","prodUpload","prodAccept","prodUndo","finalExport"])el(id).disabled=true;
+ try{await fn()}catch(e){el("prodMessage").textContent=e.message||String(e)}
+ finally{prodBusy=false;for(const id of ["prodStatus","prodRender","prodUpload","prodAccept","prodUndo","finalExport"])el(id).disabled=false}
+}}
+async function preflightProduction(i){
+ const r=await(await prodRequest("status")).json();
+ if(!p.segments[i]?.reviewed)throw Error("先在上方通过这镜的分镜方案。");
+ const unaccepted=r.slice(0,i).findIndex(x=>!x.accepted);
+ if(unaccepted>=0)throw Error("第 "+(unaccepted+1)+" 镜还未完成成片验收。");
+ if(r[i]?.accepted)throw Error("当前镜已验收，先撤回才可替换。");
+}
+function showProduced(i,r){
+ if(i!==active)return;
+ clearProductionPreview();
+ if(!r?.digest){el("prodMessage").textContent="这一镜还没有合格的待审视频。";return}
+ reviewFor=i;
+ const video=el("prodPreview");
+ video.src=prodURL("preview",i)+"&r="+encodeURIComponent(r.digest);
+ video.style.display="block";el("manualChecks").style.display=r.accepted?"none":"block";
+ el("prodMessage").textContent=(r.accepted?"已通过人工验收。":"技术检查通过，等待看片验收。")+" "+r.media.width+"×"+r.media.height+"，"+r.media.seconds.toFixed(2)+" 秒";
+}
+el("prodStatus").onclick=prodWrap(async()=>{await save();const i=active;const state=await (await prodRequest("status")).json();showProduced(i,state[i]);if(state.length)el("prodMessage").textContent+=" 共 "+state.filter(r=>r.accepted).length+" / "+state.length+" 镜已通过。"});
+el("prodRender").onclick=prodWrap(async()=>{
+ const f=el("renderWorkflow").files[0];if(!f)throw Error("先选择已经跑通的 ComfyUI API JSON 工作流。");
+ if(f.size>2097152)throw Error("工作流超过 2 MiB。");
+ const i=active;await save();await preflightProduction(i);clearProductionPreview();el("finalDownload").hidden=true;
+ el("prodMessage").textContent="已在请求本机 ComfyUI 生成，保持本页面打开…";
+ const rec=await(await prodRequest("render","POST",f,i)).json();showProduced(i,rec)
+});
+el("prodUpload").onclick=()=>el("prodFile").click();
+el("prodFile").onchange=prodWrap(async()=>{
+ const f=el("prodFile").files[0];el("prodFile").value="";if(!f)return;
+ if(f.size>250*1024*1024)throw Error("镜头文件超过 250 MiB。");
+ const i=active;await save();await preflightProduction(i);clearProductionPreview();el("finalDownload").hidden=true;
+ el("prodMessage").textContent="正在检测源分辨率、音轨、时长和解码…";
+ const rec=await(await prodRequest("upload","POST",f,i)).json();showProduced(i,rec)
+});
+el("prodAccept").onclick=prodWrap(async()=>{
+ if(reviewFor!==active)throw Error("请先查看并播放这一镜。");
+ const values=Object.fromEntries(qcNames.map(k=>[k,el("qc"+k).checked]));
+ if(!Object.values(values).every(Boolean))throw Error("请逐项验收再确认。");
+ const i=active;await save();await prodRequest("accept","POST",JSON.stringify(values),i,{"Content-Type":"application/json"});
+ el("manualChecks").style.display="none";el("prodMessage").textContent="当前镜头验收通过。可以继续下一镜。";
+});
+el("prodUndo").onclick=prodWrap(async()=>{
+ if(!confirm("撤回当前及后续的成片验收？原视频会保留。"))return;
+ const i=active;await save();await prodRequest("unaccept","POST",null,i);
+ clearProductionPreview();el("finalDownload").hidden=true;el("prodMessage").textContent="已撤回。可以重新生成当前镜头。";
+});
+el("finalExport").onclick=prodWrap(async()=>{
+ await save();const f=el("music").files[0];const ext=f?f.name.split(".").pop().toLowerCase():"";
+ if(f&&!["wav","mp3","flac"].includes(ext))throw Error("背景音乐支持 WAV、MP3 或 FLAC。");
+ if(f&&f.size>30*1024*1024)throw Error("背景音乐文件超过 30 MiB。");
+ el("finalDownload").hidden=true;el("prodMessage").textContent="正在合成并检查成片…";
+ const info=await(await prodRequest("final","POST",f??null,null,{"X-Studio-Music":ext})).json();
+ el("prodMessage").textContent="成片检测通过："+info.width+"×"+info.height+"，"+info.seconds.toFixed(2)+" 秒，带音轨。";
+ el("finalDownload").href=prodURL("final");el("finalDownload").hidden=false;
+});
+window.addEventListener("beforeunload",e=>{if(dirty||sourceDirty){e.preventDefault();e.returnValue=""}});
+(async()=>{try{const r=await fetch("project",{headers:{"X-Studio-Key":key}});if(!r.ok)throw Error("读取本机项目失败。");p=(await r.json())||empty();p.roles=p.roles||[];p.segments=p.segments||[];active=Math.max(0,p.segments.findIndex(s=>!s.reviewed));sync();status("可开始制作")}catch(e){note(e)}})();
+</script></html>
