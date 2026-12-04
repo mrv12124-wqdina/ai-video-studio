@@ -16,7 +16,8 @@
 <p id="speechMessage" role="status" class="muted"></p><audio id="speechPreview" controls preload="metadata" hidden></audio>
 <p class="muted">有对白时，视频工作流的口型链路需从 LoadAudio 读取 <code>{{DIALOGUE_AUDIO}}</code>；完片使用同一份已批准的对白。</p>
 <div class="tools"><button id="prodStatus">查看制作状态</button><button id="prodRender">本机生成此镜</button><button id="prodUpload">导入此镜 MP4</button><input id="renderWorkflow" type="file" accept=".json"><input id="prodFile" type="file" accept=".mp4,video/mp4" hidden></div>
-<p class="muted">使用本机已跑通的 API 格式工作流：提示词输入为 <code>{{SHOT_PROMPT}}</code>，角色图文件名可绑定为 <code>{{ROLE_1_IMAGE}}</code> 等；工作流需输出一个带声音的 MP4。</p>
+<label>H3 场景参考图（可选，可跨镜复用） <input id="h3Scene" type="file" accept="image/png,image/jpeg,image/webp"></label>
+<p class="muted">支持直接导入原生 H3 R2V 画布（试验版）；可选场景参考图，角色使用已确认参考图。R2V 参考音频不等于已验证口型。其他本机 API 工作流：提示词输入为 <code>{{SHOT_PROMPT}}</code>，角色图文件名可绑定为 <code>{{ROLE_1_IMAGE}}</code> 等；工作流需输出一个带声音的 MP4。</p>
 <p id="prodMessage" role="status"></p>
 <video id="prodPreview" controls preload="metadata" style="display:none;max-width:100%;max-height:380px"></video>
 <div id="manualChecks" style="display:none">
@@ -206,11 +207,17 @@ function showProduced(i,r){
 }
 el("prodStatus").onclick=prodWrap(async()=>{await save();const i=active;const state=await (await prodRequest("status")).json();showProduced(i,state[i]);if(state.length)el("prodMessage").textContent+=" 共 "+state.filter(r=>r.accepted).length+" / "+state.length+" 镜已通过。"});
 el("prodRender").onclick=prodWrap(async()=>{
- const f=el("renderWorkflow").files[0];if(!f)throw Error("先选择已经跑通的 ComfyUI API JSON 工作流。");
+ const f=el("renderWorkflow").files[0];if(!f)throw Error("先选择 H3 R2V 画布或本机 ComfyUI API JSON 工作流。");
  if(f.size>2097152)throw Error("工作流超过 2 MiB。");
  const i=active;await save();await preflightProduction(i);clearProductionPreview();el("finalDownload").hidden=true;
  el("prodMessage").textContent="已在请求本机 ComfyUI 生成，保持本页面打开…";
- const rec=await(await prodRequest("render","POST",f,i)).json();showProduced(i,rec)
+ const scene=el("h3Scene").files[0];let body=f,headers={};
+ if(scene){
+  if(!["image/png","image/jpeg","image/webp"].includes(scene.type)||scene.size>1400000)throw Error("场景参考图需为不大于 1.4 MB 的 PNG、JPEG 或 WebP。");
+  const data=await new Promise((resolve,reject)=>{const rd=new FileReader();rd.onload=()=>resolve(rd.result);rd.onerror=reject;rd.readAsDataURL(scene)});
+  body=JSON.stringify({workflow:JSON.parse(await f.text()),scene:data});headers={"X-Studio-Workflow":"scene","Content-Type":"application/json"};
+ }
+ const rec=await(await prodRequest("render","POST",body,i,headers)).json();showProduced(i,rec)
 });
 el("prodUpload").onclick=()=>el("prodFile").click();
 el("prodFile").onchange=prodWrap(async()=>{

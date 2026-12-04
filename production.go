@@ -472,7 +472,7 @@ func serveProduction(w http.ResponseWriter, r *http.Request, projectPath, action
 		if action == "upload" {
 			e = stageVideo(w, r, temp, shotCap)
 		} else {
-			e = renderLocal(ctx, r, p, i, temp, dialogue)
+			e = renderLocal(ctx, r, p, i, temp, dialogue, speech.Seconds)
 		}
 		if e != nil {
 			fail(e)
@@ -548,13 +548,29 @@ func serveProduction(w http.ResponseWriter, r *http.Request, projectPath, action
 	}
 }
 
-func renderLocal(ctx context.Context, r *http.Request, p project, i int, temp string, dialogue string) error {
-	b, e := io.ReadAll(io.LimitReader(r.Body, (2<<20)+1))
-	if e != nil || len(b) > 2<<20 {
-		return errors.New("ComfyUI 工作流最大 2 MiB")
+func renderLocal(ctx context.Context, r *http.Request, p project, i int, temp string, dialogue string, speechSeconds float64) error {
+	limit := int64(2 << 20)
+	envelope := r.Header.Get("X-Studio-Workflow") == "scene"
+	if envelope {
+		limit = 4 << 20
+	}
+	b, e := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	if e != nil || int64(len(b)) > limit {
+		return errors.New("工作流或场景图超过大小限制")
+	}
+	var scene string
+	if envelope {
+		var payload struct {
+			Workflow json.RawMessage
+			Scene    string
+		}
+		if e = json.Unmarshal(b, &payload); e != nil || len(payload.Workflow) > 2<<20 || len(payload.Scene) > 1900000 {
+			return errors.New("工作流或场景图格式不正确")
+		}
+		b, scene = payload.Workflow, payload.Scene
 	}
 	if len(bytes.TrimSpace(b)) == 0 {
-		return errors.New("请导入已经在本机跑通的 ComfyUI API 工作流")
+		return errors.New("请选择 H3 R2V 画布或本机 API 工作流")
 	}
-	return executeComfy(ctx, b, p, i, temp, dialogue)
+	return executeComfy(ctx, b, p, i, temp, dialogue, scene, speechSeconds)
 }

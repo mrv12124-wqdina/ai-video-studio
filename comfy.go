@@ -24,6 +24,15 @@ import (
 
 const comfyBase = "http://127.0.0.1:8188"
 
+type comfyTargetKey struct{}
+
+func targetComfy(ctx context.Context) string {
+	if base, ok := ctx.Value(comfyTargetKey{}).(string); ok {
+		return base
+	}
+	return comfyBase
+}
+
 var localModels = &http.Client{
 	Transport:     &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext, ResponseHeaderTimeout: 7 * time.Minute},
 	CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
@@ -128,7 +137,7 @@ func postLocalMedia(ctx context.Context, raw []byte, ext string) (string, error)
 	if e = w.Close(); e != nil {
 		return "", e
 	}
-	resp, e := localRequest(ctx, "POST", comfyBase+"/upload/image", w.FormDataContentType(), &body)
+	resp, e := localRequest(ctx, "POST", targetComfy(ctx)+"/upload/image", w.FormDataContentType(), &body)
 	if e != nil {
 		return "", e
 	}
@@ -163,9 +172,12 @@ func readGraph(b []byte) (map[string]comfyNode, error) {
 	return graph, nil
 }
 func bindGraph(ctx context.Context, g map[string]comfyNode, p project, i int) error {
+	return bindGraphAssets(ctx, g, p, i, "", "")
+}
+func bindGraphAssets(ctx context.Context, g map[string]comfyNode, p project, i int, scene, tags string) error {
 	shot := p.Segments[i]
 	var source strings.Builder
-	source.WriteString("写实真人电影，不要动画。按原文表现，不增删事件。保持角色外观、声音和场景延续。参考图片只定义对应角色的身份。\n原文：")
+	source.WriteString("写实真人电影，不要动画。按原文表现，不增删事件。保持角色外观、声音和场景延续。参考素材按下方标签使用。\n原文：")
 	source.WriteString(shot.Text)
 	source.WriteString("\n镜头：")
 	source.WriteString(shot.Prompt)
@@ -182,7 +194,18 @@ func bindGraph(ctx context.Context, g map[string]comfyNode, p project, i int) er
 			}
 			if s == "{{SHOT_PROMPT}}" {
 				promptCount++
-				n.Inputs[k] = source.String()
+				n.Inputs[k] = source.String() + tags
+				continue
+			}
+			if s == "{{SCENE_IMAGE}}" {
+				if n.Class != "LoadImage" || k != "image" || scene == "" {
+					return errors.New("场景绑定需要本机参考图")
+				}
+				name, e := postReference(ctx, scene)
+				if e != nil {
+					return e
+				}
+				n.Inputs[k] = name
 				continue
 			}
 			m := tokenRole.FindStringSubmatch(s)
@@ -307,23 +330,41 @@ func returnedVideo(h comfyHistory) (comfyFile, error) {
 	return found[0], nil
 }
 
-func executeComfy(ctx context.Context, workflow []byte, p project, i int, temp string, dialogue string) error {
-	graph, e := readGraph(workflow)
-	if e != nil {
-		return e
+func executeComfy(ctx context.Context, workflow []byte, p project, i int, temp string, dialogue, scene string, speechSeconds float64) error {
+	var graph map[string]comfyNode
+	var tags string
+	var e error
+	if h3Canvas(workflow) {
+		graph, tags, e = h3Graph(p, i, scene != "", speechSeconds)
+		if e != nil {
+			return e
+		}
+		base, probeErr := locateH3(ctx, graph)
+		if probeErr != nil {
+			return probeErr
+		}
+		ctx = context.WithValue(ctx, comfyTargetKey{}, base)
+	} else {
+		if scene != "" {
+			return errors.New("此场景图选项仅适用于原生 H3 R2V 画布")
+		}
+		graph, e = readGraph(workflow)
+		if e != nil {
+			return e
+		}
 	}
 	if dialogue != "" {
 		if e = bindAudio(ctx, graph, dialogue); e != nil {
 			return e
 		}
 	}
-	if e = bindGraph(ctx, graph, p, i); e != nil {
+	if e = bindGraphAssets(ctx, graph, p, i, scene, tags); e != nil {
 		return e
 	}
 	var response struct {
 		ID string `json:"prompt_id"`
 	}
-	if e = localJSON(ctx, "POST", comfyBase+"/prompt", map[string]any{"prompt": graph}, &response); e != nil {
+	if e = localJSON(ctx, "POST", targetComfy(ctx)+"/prompt", map[string]any{"prompt": graph}, &response); e != nil {
 		return e
 	}
 	if !comfyID.MatchString(response.ID) {
@@ -338,7 +379,7 @@ func executeComfy(ctx context.Context, workflow []byte, p project, i int, temp s
 		case <-timer.C:
 		}
 		var history map[string]comfyHistory
-		if e = localJSON(ctx, "GET", comfyBase+"/history/"+response.ID, nil, &history); e != nil {
+		if e = localJSON(ctx, "GET", targetComfy(ctx)+"/history/"+response.ID, nil, &history); e != nil {
 			return e
 		}
 		result, ok := history[response.ID]
@@ -356,7 +397,7 @@ func executeComfy(ctx context.Context, workflow []byte, p project, i int, temp s
 			return e
 		}
 		query := url.Values{"filename": {f.Filename}, "subfolder": {f.Subfolder}, "type": {f.Type}}
-		resp, e := localRequest(ctx, "GET", comfyBase+"/view?"+query.Encode(), "", nil)
+		resp, e := localRequest(ctx, "GET", targetComfy(ctx)+"/view?"+query.Encode(), "", nil)
 		if e != nil {
 			return e
 		}
