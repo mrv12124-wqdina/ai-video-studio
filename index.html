@@ -16,6 +16,7 @@
 <p id="speechMessage" role="status" class="muted"></p><audio id="speechPreview" controls preload="metadata" hidden></audio>
 <p class="muted">有对白时，视频工作流的口型链路需从 LoadAudio 读取 <code>{{DIALOGUE_AUDIO}}</code>；完片使用同一份已批准的对白。</p>
 <div class="tools"><button id="prodStatus">查看制作状态</button><button id="prodRender">本机生成此镜</button><button id="prodUpload">导入此镜 MP4</button><input id="renderWorkflow" type="file" accept=".json"><input id="prodFile" type="file" accept=".mp4,video/mp4" hidden></div>
+<label>ComfyUI 本机端口 <input id="comfyPort" type="number" min="1" max="65535" step="1" placeholder="留空自动检测"></label>
 <label>H3 场景参考图（可选，可跨镜复用） <input id="h3Scene" type="file" accept="image/png,image/jpeg,image/webp"></label>
 <p class="muted">支持直接导入原生 H3 R2V 画布（试验版）；可选场景参考图，角色使用已确认参考图。R2V 参考音频不等于已验证口型。其他本机 API 工作流：提示词输入为 <code>{{SHOT_PROMPT}}</code>，角色图文件名可绑定为 <code>{{ROLE_1_IMAGE}}</code> 等；工作流需输出一个带声音的 MP4。</p>
 <p id="prodMessage" role="status"></p>
@@ -212,10 +213,12 @@ el("prodRender").onclick=prodWrap(async()=>{
  const i=active;await save();await preflightProduction(i);clearProductionPreview();el("finalDownload").hidden=true;
  el("prodMessage").textContent="已在请求本机 ComfyUI 生成，保持本页面打开…";
  const scene=el("h3Scene").files[0];let body=f,headers={};
+ const port=el("comfyPort");if(!port.checkValidity())throw Error("ComfyUI 端口应为 1 到 65535 的整数。");
+ if(port.value)headers["X-Studio-Comfy-Port"]=port.value;
  if(scene){
   if(!["image/png","image/jpeg","image/webp"].includes(scene.type)||scene.size>1400000)throw Error("场景参考图需为不大于 1.4 MB 的 PNG、JPEG 或 WebP。");
   const data=await new Promise((resolve,reject)=>{const rd=new FileReader();rd.onload=()=>resolve(rd.result);rd.onerror=reject;rd.readAsDataURL(scene)});
-  body=JSON.stringify({workflow:JSON.parse(await f.text()),scene:data});headers={"X-Studio-Workflow":"scene","Content-Type":"application/json"};
+  body=JSON.stringify({workflow:JSON.parse(await f.text()),scene:data});headers["X-Studio-Workflow"]="scene";headers["Content-Type"]="application/json";
  }
  const rec=await(await prodRequest("render","POST",body,i,headers)).json();showProduced(i,rec)
 });

@@ -549,6 +549,10 @@ func serveProduction(w http.ResponseWriter, r *http.Request, projectPath, action
 }
 
 func renderLocal(ctx context.Context, r *http.Request, p project, i int, temp string, dialogue string, speechSeconds float64) error {
+	ctx, err := comfyWithPort(ctx, r.Header.Get("X-Studio-Comfy-Port"))
+	if err != nil {
+		return err
+	}
 	limit := int64(2 << 20)
 	envelope := r.Header.Get("X-Studio-Workflow") == "scene"
 	if envelope {

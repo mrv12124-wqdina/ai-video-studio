@@ -33,6 +33,57 @@ func targetComfy(ctx context.Context) string {
 	return comfyBase
 }
 
+const comfyDesktopBase = "http://127.0.0.1:8000"
+
+type comfyPortKey struct{}
+
+func comfyWithPort(ctx context.Context, raw string) (context.Context, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ctx, nil
+	}
+	port, e := strconv.Atoi(raw)
+	if e != nil || port < 1 || port > 65535 || strconv.Itoa(port) != raw {
+		return ctx, errors.New("ComfyUI 本机端口应为 1 到 65535 的数字，不能填网页地址")
+	}
+	return context.WithValue(ctx, comfyPortKey{}, "http://127.0.0.1:"+raw), nil
+}
+
+func comfyCandidates(ctx context.Context, desktopFirst bool) []string {
+	if chosen, ok := ctx.Value(comfyPortKey{}).(string); ok {
+		return []string{chosen}
+	}
+	if desktopFirst {
+		return []string{comfyDesktopBase, comfyBase}
+	}
+	return []string{comfyBase, comfyDesktopBase}
+}
+
+func locateComfy(ctx context.Context) (string, error) {
+	for _, base := range comfyCandidates(ctx, false) {
+		probe, stop := context.WithTimeout(ctx, 3*time.Second)
+		var stats struct {
+			System struct {
+				OS string `json:"os"`
+			} `json:"system"`
+			Devices []struct {
+				Name string `json:"name"`
+				Type string `json:"type"`
+			} `json:"devices"`
+		}
+		e := localJSON(probe, http.MethodGet, base+"/system_stats", nil, &stats)
+		stop()
+		if e == nil && stats.System.OS != "" && len(stats.Devices) > 0 &&
+			stats.Devices[0].Name != "" && stats.Devices[0].Type != "" {
+			return base, nil
+		}
+	}
+	if chosen, ok := ctx.Value(comfyPortKey{}).(string); ok {
+		return "", fmt.Errorf("未在 %s 找到运行中的 ComfyUI；未提交生成", chosen)
+	}
+	return "", errors.New("未在默认端口 8188 或 8000 找到运行中的 ComfyUI。先启动 ComfyUI；如果使用其他端口，请在上方填入端口号")
+}
+
 var localModels = &http.Client{
 	Transport:     &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext, ResponseHeaderTimeout: 7 * time.Minute},
 	CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
@@ -352,6 +403,11 @@ func executeComfy(ctx context.Context, workflow []byte, p project, i int, temp s
 		if e != nil {
 			return e
 		}
+		base, probeErr := locateComfy(ctx)
+		if probeErr != nil {
+			return probeErr
+		}
+		ctx = context.WithValue(ctx, comfyTargetKey{}, base)
 	}
 	if dialogue != "" {
 		if e = bindAudio(ctx, graph, dialogue); e != nil {

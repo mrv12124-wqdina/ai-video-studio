@@ -111,7 +111,7 @@ func h3Graph(p project, i int, scene bool, speechSeconds float64) (map[string]co
 	return g, tags.String(), nil
 }
 
-// Discover only the two documented loopback defaults. Do not POST any
+// Discover the specified loopback port or the two defaults. Do not POST any
 // footage or prompts until the H3 node and its exact models are present.
 func locateH3(ctx context.Context, g map[string]comfyNode) (string, error) {
 	type nodeInfo struct {
@@ -119,7 +119,7 @@ func locateH3(ctx context.Context, g map[string]comfyNode) (string, error) {
 	}
 	var sawH3 bool
 	var modelIssue error
-	for _, base := range []string{"http://127.0.0.1:8000", comfyBase} {
+	for _, base := range comfyCandidates(ctx, true) {
 		probe, done := context.WithTimeout(ctx, 4*time.Second)
 		var info map[string]nodeInfo
 		err := localJSON(probe, http.MethodGet, base+"/object_info/MiniMaxH3ReferenceToVideo", nil, &info)
@@ -163,6 +163,9 @@ func locateH3(ctx context.Context, g map[string]comfyNode) (string, error) {
 	}
 	if sawH3 && modelIssue != nil {
 		return "", modelIssue
+	}
+	if chosen, ok := ctx.Value(comfyPortKey{}).(string); ok {
+		return "", fmt.Errorf("在 %s 找不到 H3 R2V 节点，未提交生成", chosen)
 	}
 	return "", fmt.Errorf("在本机 ComfyUI 默认端口 8000 或 8188 找不到 H3 R2V 节点；请打开已导入模板的 ComfyUI")
 }
