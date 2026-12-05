@@ -306,8 +306,12 @@ func audioBinding(g map[string]comfyNode) (string, error) {
 	if id == "" {
 		return "", errors.New("工作流没有绑定 {{DIALOGUE_AUDIO}}；不能用随机声线代替")
 	}
-	var depends func(string, map[string]bool) bool
-	depends = func(current string, seen map[string]bool) bool {
+	// A sound-only connection into a muxer may reach SaveVideo, but it
+	// cannot drive its frames. Trace only visual inputs across the known
+	// packing/output nodes; upstream audio conditioning can still contribute.
+	// This is a structural prerequisite, not a proof of visual synchronization.
+	var followsPicture func(string, map[string]bool) bool
+	followsPicture = func(current string, seen map[string]bool) bool {
 		if current == id {
 			return true
 		}
@@ -315,13 +319,23 @@ func audioBinding(g map[string]comfyNode) (string, error) {
 			return false
 		}
 		seen[current] = true
-		for _, raw := range g[current].Inputs {
+		node := g[current]
+		class := strings.ToLower(node.Class)
+		isPacker := class == "createvideo" || strings.Contains(class, "savevideo") || strings.Contains(class, "videocombine")
+		for input, raw := range node.Inputs {
+			if isPacker {
+				switch strings.ToLower(input) {
+				case "image", "images", "frames", "video":
+				default:
+					continue
+				}
+			}
 			ref, ok := raw.([]any)
 			if !ok || len(ref) != 2 {
 				continue
 			}
 			up, ok := ref[0].(string)
-			if ok && depends(up, seen) {
+			if ok && followsPicture(up, seen) {
 				return true
 			}
 		}
@@ -329,11 +343,11 @@ func audioBinding(g map[string]comfyNode) (string, error) {
 	}
 	for k, node := range g {
 		class := strings.ToLower(node.Class)
-		if (strings.Contains(class, "savevideo") || strings.Contains(class, "videocombine")) && depends(k, map[string]bool{}) {
+		if (strings.Contains(class, "savevideo") || strings.Contains(class, "videocombine")) && followsPicture(k, map[string]bool{}) {
 			return id, nil
 		}
 	}
-	return "", errors.New("对白节点没有连到保存视频的链路")
+	return "", errors.New("对白没有连到生成画面的链路。只在保存时加音轨不能对口型，请让对白进入视频采样或口型节点")
 }
 func bindAudio(ctx context.Context, g map[string]comfyNode, path string) error {
 	id, e := audioBinding(g)

@@ -14,7 +14,7 @@
 <p id="productionShot"></p>
 <div class="tools"><button id="speak">生成本镜对白</button><button id="speechStatus">重新打开对白</button><button id="speechOK">确认试听版本</button></div>
 <p id="speechMessage" role="status" class="muted"></p><audio id="speechPreview" controls preload="metadata" hidden></audio>
-<p class="muted">有对白时，视频工作流的口型链路需从 LoadAudio 读取 <code>{{DIALOGUE_AUDIO}}</code>；完片使用同一份已批准的对白。</p>
+<p class="muted">有对白时，用 LoadAudio 的 <code>{{DIALOGUE_AUDIO}}</code> 驱动画面生成或口型节点，不能只在保存时加音轨；完片口型仍须看片确认。</p>
 <div class="tools"><button id="prodStatus">查看制作状态</button><button id="prodRender">本机生成此镜</button><button id="prodUpload">导入此镜 MP4</button><input id="renderWorkflow" type="file" accept=".json"><input id="prodFile" type="file" accept=".mp4,video/mp4" hidden></div>
 <label>ComfyUI 本机端口 <input id="comfyPort" type="number" min="1" max="65535" step="1" placeholder="留空自动检测"></label>
 <label>H3 场景参考图（可选，可跨镜复用） <input id="h3Scene" type="file" accept="image/png,image/jpeg,image/webp"></label>

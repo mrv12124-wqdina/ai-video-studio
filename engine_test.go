@@ -88,3 +88,27 @@ func TestObviousSpeechCoverageAndPronoun(t *testing.T) {
 		t.Fatal(e, draft.Roles)
 	}
 }
+
+func TestDialogueMuxIsNotPictureConditioning(t *testing.T) {
+	link := func(id string) []any { return []any{id, 0} }
+	graph := map[string]comfyNode{
+		"1": {Class: "LoadAudio", Inputs: map[string]any{"audio": "{{DIALOGUE_AUDIO}}"}},
+		"2": {Class: "VAEDecode", Inputs: map[string]any{"samples": link("6")}},
+		"3": {Class: "CreateVideo", Inputs: map[string]any{"images": link("2"), "audio": link("1")}},
+		"4": {Class: "SaveVideo", Inputs: map[string]any{"video": link("3")}},
+		"5": {Class: "LTXVAudioVAEEncode", Inputs: map[string]any{"audio": link("1")}},
+		"6": {Class: "SamplerCustomAdvanced", Inputs: map[string]any{"latent_image": link("7")}},
+		"7": {Class: "LTXVConcatAVLatent", Inputs: map[string]any{}},
+	}
+	if _, err := audioBinding(graph); err == nil {
+		t.Fatal("CreateVideo mux alone accepted as conditioning")
+	}
+	graph["4"] = comfyNode{Class: "VHS_VideoCombine", Inputs: map[string]any{"images": link("2"), "audio": link("1")}}
+	if _, err := audioBinding(graph); err == nil {
+		t.Fatal("VHS_VideoCombine mux alone accepted as conditioning")
+	}
+	graph["7"].Inputs["audio_latent"] = link("5")
+	if id, err := audioBinding(graph); id != "1" || err != nil {
+		t.Fatal("approved WAV feeds the joint latent and video frames", id, err)
+	}
+}
